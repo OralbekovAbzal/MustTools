@@ -178,26 +178,33 @@ tx = DB.Transaction(doc, u"Проёмы")
 o = tx.GetFailureHandlingOptions(); o.SetFailuresPreprocessor(Quiet()); tx.SetFailureHandlingOptions(o)
 tx.Start()
 
-# 1) закрыть разрывы и запомнить проёмы
+# 1) в каждый разрыв — отдельная стена-вставка, существующие стены не трогаем
 openings = []
 for g in groups:
     items = sorted(g["items"], key=lambda it: it[0])
-    cur = items[0]
-    for nxt in items[1:]:
+    for cur, nxt in zip(items, items[1:]):
         gap = (nxt[0] - cur[1]) / MM
-        k = None
-        if MIN_GAP <= gap <= MAX_GAP:
-            k = classify(g, cur[1], nxt[0], cur[2].Width / 2)
-        if k in ("window", "door"):
-            p0, p1 = at(g["o"], g["d"], cur[0]), at(g["o"], g["d"], nxt[1])
-            cur[2].Location.Curve = DB.Line.CreateBound(DB.XYZ(p0[0], p0[1], z), DB.XYZ(p1[0], p1[1], z))
-            doc.Delete(nxt[2].Id)
-            openings.append((cur[2], (cur[1] + nxt[0]) / 2, gap, k, g))
-            cur = [cur[0], nxt[1], cur[2]]
-        else:
-            if k == "curtain":
-                stat[u"витражных проёмов пропущено"] += 1
-            cur = nxt
+        if not (MIN_GAP <= gap <= MAX_GAP):
+            continue
+        k = classify(g, cur[1], nxt[0], cur[2].Width / 2)
+        if k == "curtain":
+            stat[u"витражных проёмов пропущено"] += 1
+            continue
+        if k not in ("window", "door"):
+            continue
+        p0, p1 = at(g["o"], g["d"], cur[1]), at(g["o"], g["d"], nxt[0])
+        src = cur[2]
+        filler = DB.Wall.Create(doc, DB.Line.CreateBound(DB.XYZ(p0[0], p0[1], z), DB.XYZ(p1[0], p1[1], z)),
+                                src.WallType.Id, level.Id, 3000 * MM, 0.0, False, False)
+        for bip in (DB.BuiltInParameter.WALL_HEIGHT_TYPE, DB.BuiltInParameter.WALL_TOP_OFFSET,
+                    DB.BuiltInParameter.WALL_BASE_OFFSET):
+            ps, pf = src.get_Parameter(bip), filler.get_Parameter(bip)
+            if ps and pf and not pf.IsReadOnly:
+                if ps.StorageType == DB.StorageType.ElementId:
+                    pf.Set(ps.AsElementId())
+                else:
+                    pf.Set(ps.AsDouble())
+        openings.append((filler, (cur[1] + nxt[0]) / 2, gap, k, g))
 doc.Regenerate()
 
 # 2) поставить проёмы
