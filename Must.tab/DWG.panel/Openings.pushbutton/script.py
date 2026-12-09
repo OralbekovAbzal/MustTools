@@ -70,8 +70,9 @@ def walk(geo):
                 pts[k].append((p.X, p.Y))
         elif isinstance(obj, DB.Arc):
             pts[k].append((obj.Center.X, obj.Center.Y))
-            for i in (0, 1):
-                p = obj.GetEndPoint(i); pts[k].append((p.X, p.Y))
+            if obj.IsBound:                      # у окружности концов нет
+                for i in (0, 1):
+                    p = obj.GetEndPoint(i); pts[k].append((p.X, p.Y))
         elif isinstance(obj, DB.Line):
             for i in (0, 1):
                 p = obj.GetEndPoint(i); pts[k].append((p.X, p.Y))
