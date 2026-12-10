@@ -3,24 +3,25 @@ __title__ = "Проёмы"
 __doc__ = "Находит разрывы в стенах, по DWG определяет окно/дверь, закрывает разрыв и ставит проём BI"
 import math
 from collections import defaultdict, Counter
+from System.Collections.Generic import List
 from pyrevit import revit, DB, forms
 from Autodesk.Revit.UI.Selection import ObjectType
 from Autodesk.Revit.DB.Structure import StructuralType
+import mustcfg
+from mustlib import (MM, TAG, TAG_FILLER, norm, tname, layer_of, is_our_wall, is_filler,
+                     is_tagged, hosted, set_comment, pick_base_type, QuietTransaction)
 
 doc, uidoc = revit.doc, revit.uidoc
-MM = 1 / 304.8
-SILL = 900                    # высота подоконника, мм
 MIN_GAP, MAX_GAP = 500, 3500  # какие разрывы считать проёмами, мм
-TAG = u"MustTools"
 
 WIN_FAMILY = u"(Окна)Проем"
 DOOR_FAMILY = u"(двери)проем"
-WINDOWS = [(2060, 1750, u"ОК-1"), (1460, 1750, u"ОК-2"), (675, 1750, u"ОК-3"),
-           (975, 1750, u"ОК-4"), (850, 1150, u"ОК-5"), (1760, 1750, u"ОК-6")]
-DOOR_W = [810, 910, 1010, 1210, 1310]
-
-def norm(s):
-    return s.replace(u"A", u"А").strip().lower()
+# таблицы проекта — из настроек модели (по умолчанию: mustcfg.DEFAULTS)
+WINDOWS = [(int(r["w"]), int(r["h"]), r["mark"], r.get("sill"))
+           for r in mustcfg.get(doc, "openings_windows")]
+DOOR_W = [int(x) for x in mustcfg.get(doc, "openings_door_widths")]
+DOOR_H = int(mustcfg.get(doc, "openings_door_h"))
+DOOR_H_THICK = int(mustcfg.get(doc, "openings_door_h_thick"))
 
 def kind_of_layer(name):
     n = norm(name)
@@ -31,10 +32,6 @@ def kind_of_layer(name):
     if u"двер" in n:
         return "door"
     return None
-
-def tname(t):
-    p = t.get_Parameter(DB.BuiltInParameter.SYMBOL_NAME_PARAM)
-    return p.AsString() if p else u""
 
 def at(o, d, t):
     return (o[0] + d[0] * t, o[1] + d[1] * t)
@@ -47,22 +44,18 @@ ref = uidoc.Selection.PickObject(ObjectType.Element, "Выбери связан�
 inst = doc.GetElement(ref)
 if not isinstance(inst, DB.ImportInstance):
     forms.alert("Это не DWG", exitscript=True)
+SILL = mustcfg.ask_num(doc, "openings_sill", u"Высота подоконника окон, мм\n"
+                       u"(свой подоконник марки можно задать в «Настройках»):", 900, u"Проёмы")
 
 # ---------- точки окон/дверей/витражей из DWG
 pts = defaultdict(list)
-
-def layer_of(obj):
-    gs = doc.GetElement(obj.GraphicsStyleId)
-    if gs and gs.GraphicsStyleCategory:
-        return gs.GraphicsStyleCategory.Name
-    return u""
 
 def walk(geo):
     for obj in geo:
         if isinstance(obj, DB.GeometryInstance):
             walk(obj.GetInstanceGeometry())
             continue
-        k = kind_of_layer(layer_of(obj))
+        k = kind_of_layer(layer_of(doc, obj))
         if k is None:
             continue
         if isinstance(obj, DB.PolyLine):
@@ -79,9 +72,26 @@ def walk(geo):
 
 walk(inst.get_Geometry(DB.Options()))
 
+# ---------- прошлый запуск: вставки и проёмы MustTools на этом этаже
+def our_openings(w):
+    return [i for i in hosted(w) if is_tagged(doc.GetElement(i))]
+
+def is_old_filler(w):
+    """вставка «Проёмов»; старые версии не ставили комментарий — узнаём по проёму MustTools"""
+    if is_filler(w):
+        return True
+    return bool(our_openings(w)) and w.Location.Curve.Length <= (MAX_GAP + 50) * MM
+
+level_walls = [w for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall)
+               if w.LevelId == level.Id and is_our_wall(w)]
+old_fillers = [w for w in level_walls if is_old_filler(w)]
+old_ops = {}
+for w in level_walls:
+    for i in our_openings(w):
+        old_ops[i.ToString()] = i
+
 # ---------- стены этажа -> группы «одна линия, один тип»
-walls = [w for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall)
-         if w.LevelId == level.Id and tname(w.WallType).startswith((u"нс_", u"пг_", u"ст_"))]
+walls = [w for w in level_walls if not is_old_filler(w)]
 
 groups = []
 for w in walls:
@@ -144,13 +154,20 @@ def set_param(el, bips, names, value):
             p.Set(value); return True
     return False
 
+base_sym = {
+    WIN_FAMILY: pick_base_type(doc, "openings_base_window", fam_syms[WIN_FAMILY].values(),
+                               u"Базовый тип окна-проёма для копирования"),
+    DOOR_FAMILY: pick_base_type(doc, "openings_base_door", fam_syms[DOOR_FAMILY].values(),
+                                u"Базовый тип двери-проёма для копирования"),
+}
+
 warned = set()
 def get_symbol(family, w, h):
     syms = fam_syms[family]
     name = u"(проем){}x{}h".format(w, h)
     if name in syms:
         return syms[name]
-    ns = list(syms.values())[0].Duplicate(name)
+    ns = base_sym[family].Duplicate(name)
     okw = set_param(ns, ("FAMILY_WIDTH_PARAM", "WINDOW_WIDTH", "DOOR_WIDTH"),
                     (u"Ширина", u"Width", u"ADSK_Размер_Ширина"), w * MM)
     okh = set_param(ns, ("FAMILY_HEIGHT_PARAM", "WINDOW_HEIGHT", "DOOR_HEIGHT"),
@@ -161,81 +178,75 @@ def get_symbol(family, w, h):
     syms[name] = ns
     return ns
 
-class Quiet(DB.IFailuresPreprocessor):
-    def PreprocessFailures(self, fa):
-        result = DB.FailureProcessingResult.Continue
-        for f in fa.GetFailureMessages():
-            if f.GetSeverity() == DB.FailureSeverity.Warning:
-                fa.DeleteWarning(f)
-            elif f.HasResolutions():
-                fa.ResolveFailure(f)
-                result = DB.FailureProcessingResult.ProceedWithCommit
-        return result
-
 z = level.Elevation
 stat = Counter()
-tx = DB.Transaction(doc, u"Проёмы")
-o = tx.GetFailureHandlingOptions(); o.SetFailuresPreprocessor(Quiet()); tx.SetFailureHandlingOptions(o)
-tx.Start()
+with QuietTransaction(doc, u"Проёмы"):
 
-# 1) в каждый разрыв — отдельная стена-вставка, существующие стены не трогаем
-openings = []
-for g in groups:
-    items = sorted(g["items"], key=lambda it: it[0])
-    for cur, nxt in zip(items, items[1:]):
-        gap = (nxt[0] - cur[1]) / MM
-        if not (MIN_GAP <= gap <= MAX_GAP):
-            continue
-        k = classify(g, cur[1], nxt[0], cur[2].Width / 2)
-        if k == "curtain":
-            stat[u"витражных проёмов пропущено"] += 1
-            continue
-        if k not in ("window", "door"):
-            continue
-        p0, p1 = at(g["o"], g["d"], cur[1]), at(g["o"], g["d"], nxt[0])
-        src = cur[2]
-        filler = DB.Wall.Create(doc, DB.Line.CreateBound(DB.XYZ(p0[0], p0[1], z), DB.XYZ(p1[0], p1[1], z)),
-                                src.WallType.Id, level.Id, 3000 * MM, 0.0, False, False)
-        for bip in (DB.BuiltInParameter.WALL_HEIGHT_TYPE, DB.BuiltInParameter.WALL_TOP_OFFSET,
-                    DB.BuiltInParameter.WALL_BASE_OFFSET):
-            ps, pf = src.get_Parameter(bip), filler.get_Parameter(bip)
-            if ps and pf and not pf.IsReadOnly:
-                if ps.StorageType == DB.StorageType.ElementId:
-                    pf.Set(ps.AsElementId())
-                else:
-                    pf.Set(ps.AsDouble())
-        openings.append((filler, (cur[1] + nxt[0]) / 2, gap, k, g))
-doc.Regenerate()
+    # 0) убрать результат прошлого запуска (только наши вставки и проёмы)
+    dels = List[DB.ElementId]([w.Id for w in old_fillers] + list(old_ops.values()))
+    if dels.Count:
+        doc.Delete(dels)
+        doc.Regenerate()
+    print(u"Удалено с прошлого запуска: вставок {}, проёмов {}".format(len(old_fillers), len(old_ops)))
 
-# 2) поставить проёмы
-for wall, tc, gap, k, g in openings:
-    mark = u""
-    if k == "window":
-        w0, h0, mark = min(WINDOWS, key=lambda x: abs(x[0] - gap))
-        if abs(w0 - gap) > 120:
-            w0, h0, mark = int(round(gap / 10.0)) * 10, 1750, u""
-        sym = get_symbol(WIN_FAMILY, w0, h0)
-    else:
-        w0 = min(DOOR_W, key=lambda x: abs(x - gap))
-        if abs(w0 - gap) > 120:
-            w0 = int(round(gap / 10.0)) * 10
-        h0 = 2370 if wall.Width >= 370 * MM else 2070
-        sym = get_symbol(DOOR_FAMILY, w0, h0)
-    if not sym.IsActive:
-        sym.Activate(); doc.Regenerate()
-    p = at(g["o"], g["d"], tc)
-    try:
-        fi = doc.Create.NewFamilyInstance(DB.XYZ(p[0], p[1], z), sym, wall, level, StructuralType.NonStructural)
+    # 1) в каждый разрыв — отдельная стена-вставка, существующие стены не трогаем
+    openings = []
+    for g in groups:
+        items = sorted(g["items"], key=lambda it: it[0])
+        for cur, nxt in zip(items, items[1:]):
+            gap = (nxt[0] - cur[1]) / MM
+            if not (MIN_GAP <= gap <= MAX_GAP):
+                continue
+            k = classify(g, cur[1], nxt[0], cur[2].Width / 2)
+            if k == "curtain":
+                stat[u"витражных проёмов пропущено"] += 1
+                continue
+            if k not in ("window", "door"):
+                continue
+            p0, p1 = at(g["o"], g["d"], cur[1]), at(g["o"], g["d"], nxt[0])
+            src = cur[2]
+            filler = DB.Wall.Create(doc, DB.Line.CreateBound(DB.XYZ(p0[0], p0[1], z), DB.XYZ(p1[0], p1[1], z)),
+                                    src.WallType.Id, level.Id, 3000 * MM, 0.0, False, False)
+            set_comment(filler, TAG_FILLER)
+            for bip in (DB.BuiltInParameter.WALL_HEIGHT_TYPE, DB.BuiltInParameter.WALL_TOP_OFFSET,
+                        DB.BuiltInParameter.WALL_USER_HEIGHT_PARAM, DB.BuiltInParameter.WALL_BASE_OFFSET):
+                ps, pf = src.get_Parameter(bip), filler.get_Parameter(bip)
+                if ps and pf and not pf.IsReadOnly:
+                    if ps.StorageType == DB.StorageType.ElementId:
+                        pf.Set(ps.AsElementId())
+                    else:
+                        pf.Set(ps.AsDouble())
+            openings.append((filler, (cur[1] + nxt[0]) / 2, gap, k, g))
+    doc.Regenerate()
+
+    # 2) поставить проёмы
+    for wall, tc, gap, k, g in openings:
+        mark, sill = u"", None
         if k == "window":
-            set_param(fi, ("INSTANCE_SILL_HEIGHT_PARAM",), (), SILL * MM)
-        set_param(fi, ("ALL_MODEL_INSTANCE_COMMENTS",), (), TAG)
-        if mark:
-            set_param(fi, ("ALL_MODEL_MARK",), (), mark)
-        stat[u"окон" if k == "window" else u"дверей"] += 1
-    except Exception as ex:
-        stat[u"ошибок"] += 1
-        print(u"ошибка: {}".format(ex))
+            w0, h0, mark, sill = min(WINDOWS, key=lambda x: abs(x[0] - gap))
+            if abs(w0 - gap) > 120:
+                w0, h0, mark, sill = int(round(gap / 10.0)) * 10, 1750, u"", None
+            sym = get_symbol(WIN_FAMILY, w0, h0)
+        else:
+            w0 = min(DOOR_W, key=lambda x: abs(x - gap))
+            if abs(w0 - gap) > 120:
+                w0 = int(round(gap / 10.0)) * 10
+            h0 = DOOR_H_THICK if wall.Width >= 370 * MM else DOOR_H
+            sym = get_symbol(DOOR_FAMILY, w0, h0)
+        if not sym.IsActive:
+            sym.Activate(); doc.Regenerate()
+        p = at(g["o"], g["d"], tc)
+        try:
+            fi = doc.Create.NewFamilyInstance(DB.XYZ(p[0], p[1], z), sym, wall, level, StructuralType.NonStructural)
+            if k == "window":
+                set_param(fi, ("INSTANCE_SILL_HEIGHT_PARAM",), (), (sill if sill is not None else SILL) * MM)
+            set_param(fi, ("ALL_MODEL_INSTANCE_COMMENTS",), (), TAG)
+            if mark:
+                set_param(fi, ("ALL_MODEL_MARK",), (), mark)
+            stat[u"окон" if k == "window" else u"дверей"] += 1
+        except Exception as ex:
+            stat[u"ошибок"] += 1
+            print(u"ошибка: {}".format(ex))
 
-tx.Commit()
 for k, n in sorted(stat.items()):
     print(u"{}: {}".format(k, n))
