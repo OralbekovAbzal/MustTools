@@ -3,6 +3,7 @@ __title__ = "Слои DWG"
 from collections import defaultdict
 from pyrevit import revit, DB, forms
 from Autodesk.Revit.UI.Selection import ObjectType
+from mustlib import layer_of, iter_geometry
 
 doc, uidoc = revit.doc, revit.uidoc
 
@@ -12,21 +13,9 @@ if not isinstance(inst, DB.ImportInstance):
     forms.alert("Это не DWG", exitscript=True)
 
 stats = defaultdict(lambda: defaultdict(int))
+for obj in iter_geometry(inst.get_Geometry(DB.Options())):
+    stats[layer_of(doc, obj) or u"<без слоя>"][obj.GetType().Name] += 1
 
-def layer_of(obj):
-    gs = doc.GetElement(obj.GraphicsStyleId)
-    if gs and gs.GraphicsStyleCategory:
-        return gs.GraphicsStyleCategory.Name
-    return "<без слоя>"
-
-def walk(geo):
-    for obj in geo:
-        if isinstance(obj, DB.GeometryInstance):
-            walk(obj.GetInstanceGeometry())
-        else:
-            stats[layer_of(obj)][obj.GetType().Name] += 1
-
-walk(inst.get_Geometry(DB.Options()))
 for layer in sorted(stats):
-    parts = ", ".join("{} {}".format(n, t) for t, n in stats[layer].items())
-    print("{}: {}".format(layer, parts))
+    parts = u", ".join(u"{} {}".format(n, t) for t, n in stats[layer].items())
+    print(u"{}: {}".format(layer, parts))
