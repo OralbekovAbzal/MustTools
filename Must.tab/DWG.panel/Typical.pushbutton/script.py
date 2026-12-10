@@ -4,7 +4,7 @@ __doc__ = "Создаёт уровни и копирует стены/плиту
 from System.Collections.Generic import List
 from pyrevit import revit, DB, forms
 import mustcfg
-from mustlib import (MM, floor_no, floor_prefix, rename_floor, is_our_wall, is_our_floor,
+from mustlib import (MM, floor_no, floor_prefix, rename_floor, is_our_wall, is_our_floor, is_insulation,
                      hosted, confirm, wall_top, set_wall_top, QuietTransaction)
 
 doc = revit.doc
@@ -51,7 +51,7 @@ if FIRST <= src_num <= LAST:
 def on_level(lvl):
     ids = List[DB.ElementId]()
     for el in DB.FilteredElementCollector(doc).OfClass(DB.Wall):
-        if el.LevelId == lvl.Id and is_our_wall(el):
+        if el.LevelId == lvl.Id and (is_our_wall(el) or is_insulation(el)):
             ids.Add(el.Id)
     for el in DB.FilteredElementCollector(doc).OfClass(DB.Floor):
         if el.LevelId == lvl.Id and is_our_floor(el):
@@ -145,12 +145,16 @@ with QuietTransaction(doc, u"Типовые этажи"):
             new_ids = DB.ElementTransformUtils.CopyElements(
                 view, src_ids, dest, DB.Transform.Identity, DB.CopyPasteOptions())
             top, top_val = wall_top(doc, lvl, slab_t)
+            ins_top, ins_val = wall_top(doc, lvl, 0)     # утеплитель — до уровня, закрывает плиту
             for eid in new_ids:
                 el = doc.GetElement(eid)
                 if isinstance(el, DB.Wall):
                     el.get_Parameter(DB.BuiltInParameter.WALL_BASE_CONSTRAINT).Set(lvl.Id)
                     el.get_Parameter(DB.BuiltInParameter.WALL_BASE_OFFSET).Set(0.0)
-                    set_wall_top(el, top, top_val)
+                    if is_insulation(el):
+                        set_wall_top(el, ins_top, ins_val)
+                    else:
+                        set_wall_top(el, top, top_val)
                 elif isinstance(el, DB.Floor):
                     el.get_Parameter(DB.BuiltInParameter.LEVEL_PARAM).Set(lvl.Id)
                     el.get_Parameter(DB.BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM).Set(0.0)

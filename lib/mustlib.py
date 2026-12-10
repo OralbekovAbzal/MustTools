@@ -8,6 +8,7 @@ import mustcfg
 MM = 1 / 304.8
 TAG = u"MustTools"                    # комментарий наших элементов
 TAG_FILLER = u"MustTools:вставка"     # стены-вставки, которые ставят «Проёмы»
+TAG_INS = u"MustTools:утеплитель"    # стены утеплителя
 WALL_PREFIXES = (u"нс_", u"пг_", u"ст_")
 PARAPET_PREFIX = u"пп_"
 FLOOR_PREFIX = u"пл_"
@@ -50,6 +51,10 @@ def is_tagged(el):
 
 def is_filler(wall):
     return comment(wall) == TAG_FILLER
+
+
+def is_insulation(wall):
+    return comment(wall) == TAG_INS
 
 
 def is_our_wall(wall):
