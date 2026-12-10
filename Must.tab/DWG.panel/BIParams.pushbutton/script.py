@@ -1,15 +1,10 @@
 # -*- coding: utf-8 -*-
 __title__ = u"Параметры\nBI"
-import re
 from pyrevit import revit, DB, forms
 from collections import defaultdict
+from mustlib import MM, tname, floor_no, is_our_wall, is_our_floor, is_tagged, PARAPET_PREFIX
 
 doc = revit.doc
-MM = 1 / 304.8
-PREF_W = (u"нс_", u"пг_", u"ст_")
-
-def tname(t):
-    return DB.Element.Name.__get__(t)
 
 def setp(el, name, val, length=False, try_type=False):
     p = el.LookupParameter(name)
@@ -29,18 +24,13 @@ def setp(el, name, val, length=False, try_type=False):
         return False
     return True
 
-def floor_no(level):
-    m = re.match(r"\s*(\d+)", level.Name)
-    return int(m.group(1)) if m else None
-
 def is_ours(el):
-    if isinstance(el, DB.Wall):
-        return tname(el.WallType).startswith(PREF_W)
+    if isinstance(el, DB.Wall):   # стены, вставки, парапет, витражи (комментарий MustTools)
+        return is_our_wall(el) or tname(el.WallType).startswith(PARAPET_PREFIX) or is_tagged(el)
     if isinstance(el, DB.Floor):
-        return tname(el.FloorType).startswith(u"пл_")
+        return is_our_floor(el)
     if isinstance(el, DB.FamilyInstance):
-        c = el.get_Parameter(DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)
-        return c is not None and c.AsString() == u"MustTools"
+        return is_tagged(el)
     return False
 
 sec = forms.ask_for_string(default="1", prompt=u"Номер секции (BI_секция):", title=u"Параметры BI")
@@ -52,7 +42,7 @@ els = []
 for cls in (DB.Wall, DB.Floor, DB.FamilyInstance):
     els += [e for e in DB.FilteredElementCollector(doc).OfClass(cls).WhereElementIsNotElementType() if is_ours(e)]
 
-ok, miss = defaultdict(int), defaultdict(int)
+ok, miss, no_num = defaultdict(int), defaultdict(int), defaultdict(int)
 def mark(res, name):
     if res: ok[name] += 1
     else: miss[name] += 1
@@ -63,11 +53,15 @@ with revit.Transaction(u"MustTools: параметры BI"):
         n = floor_no(lvl) if lvl else None
         if n is not None:
             mark(setp(e, u"BI_этаж", n), u"BI_этаж")
+        else:
+            no_num[lvl.Name if lvl else u"(без уровня)"] += 1
         mark(setp(e, u"BI_секция", sec), u"BI_секция")
         mark(setp(e, u"BI_подъезд", pod), u"BI_подъезд")
-        if isinstance(e, DB.Wall):
+        if isinstance(e, DB.Wall) and e.WallType.Kind != DB.WallKind.Curtain:
             mark(setp(e, u"BI_толщина", e.Width, length=True, try_type=True), u"BI_толщина")
 
 print(u"Элементов обработано: {}".format(len(els)))
 for name in (u"BI_этаж", u"BI_секция", u"BI_подъезд", u"BI_толщина"):
     print(u"{}: заполнено {}, нет параметра {}".format(name, ok[name], miss[name]))
+for name, n in sorted(no_num.items()):
+    print(u"BI_этаж не заполнен: уровень «{}» без номера в начале имени — {} эл.".format(name, n))

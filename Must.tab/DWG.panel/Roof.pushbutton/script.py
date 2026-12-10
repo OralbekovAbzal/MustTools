@@ -1,37 +1,12 @@
 # -*- coding: utf-8 -*-
 __title__ = u"Кровля"
-import re
 from pyrevit import revit, DB, forms
 import mustcfg
+from mustlib import (MM, tname, floor_no, is_our_wall, is_our_floor, collinear_cuts,
+                     subtract_intervals, PARAPET_PREFIX, QuietTransaction)
 
 doc = revit.doc
-MM = 1 / 304.8
-PREF_W = (u"нс_", u"пг_", u"ст_")
-
-def tname(t):
-    return DB.Element.Name.__get__(t)
-
-class Quiet(DB.IFailuresPreprocessor):
-    def PreprocessFailures(self, fa):
-        result = DB.FailureProcessingResult.Continue
-        for f in fa.GetFailureMessages():
-            if f.GetSeverity() == DB.FailureSeverity.Warning:
-                fa.DeleteWarning(f)
-            elif f.HasResolutions():
-                fa.ResolveFailure(f)
-                result = DB.FailureProcessingResult.ProceedWithCommit
-        return result
-
-def ask(prompt, default):
-    s = forms.ask_for_string(default=default, prompt=prompt, title=u"Кровля")
-    if s is None:
-        forms.alert(u"Отменено", exitscript=True)
-    v = float(s.replace(" ", "").replace(",", "."))
-    return v * 1000 if v < 1000 else v   # 39.6 или 39600 — оба ок
-
-def num(lvl):
-    m = re.match(r"\s*(\d+)", lvl.Name)
-    return int(m.group(1)) if m else None
+MIN_PARAPET = 300 * MM     # куски парапета короче не ставим
 
 def fec(cls):
     return DB.FilteredElementCollector(doc).OfClass(cls)
@@ -86,64 +61,90 @@ PARAPET_T = mustcfg.ask_num(doc, "roof_parapet_t", u"Толщина парапе
 SLAB_T, PARAPET_T = int(SLAB_T), int(PARAPET_T)
 
 levels = list(fec(DB.Level))
-under = next((l for l in levels if num(l) == under_no and u"Кровля" not in l.Name), None)
+under = next((l for l in levels if floor_no(l) == under_no and u"Кровля" not in l.Name), None)
 roof = next((l for l in levels if u"Кровля" in l.Name), None)
 if under is None or roof is None:
     forms.alert(u"Не нашёл уровень {} этажа или уровень «Кровля»".format(under_no), exitscript=True)
 
-src = [f for f in fec(DB.Floor) if f.LevelId == under.Id and tname(f.FloorType).startswith(u"пл_")]
+src = [f for f in fec(DB.Floor) if f.LevelId == under.Id and is_our_floor(f)]
 if not src:
     forms.alert(u"На {} этаже нет плиты пл_".format(under_no), exitscript=True)
 src = max(src, key=lambda f: f.get_Parameter(DB.BuiltInParameter.HOST_AREA_COMPUTED).AsDouble())
 
-t = DB.Transaction(doc, u"MustTools: кровля")
-o = t.GetFailureHandlingOptions(); o.SetFailuresPreprocessor(Quiet()); t.SetFailureHandlingOptions(o)
-t.Start()
+with QuietTransaction(doc, u"MustTools: кровля"):
 
-# 1. уровень
-roof.Elevation = slab_el * MM
-doc.Regenerate()
+    # 1. уровень
+    roof.Elevation = slab_el * MM
+    doc.Regenerate()
 
-# 2. удалить старую кровлю
-old = [f.Id for f in fec(DB.Floor) if f.LevelId == roof.Id and tname(f.FloorType).startswith(u"пл_")]
-old += [w.Id for w in fec(DB.Wall) if w.LevelId == roof.Id and tname(w.WallType).startswith(u"пп_")]
-for i in old:
-    doc.Delete(i)
+    # 2. удалить старую кровлю
+    old = [f.Id for f in fec(DB.Floor) if f.LevelId == roof.Id and is_our_floor(f)]
+    old += [w.Id for w in fec(DB.Wall) if w.LevelId == roof.Id and tname(w.WallType).startswith(PARAPET_PREFIX)]
+    for i in old:
+        doc.Delete(i)
 
-# 3. стены 12 этажа до кровли
-walls_up = 0
-for w in fec(DB.Wall):
-    if w.LevelId == under.Id and tname(w.WallType).startswith(PREF_W):
-        w.get_Parameter(DB.BuiltInParameter.WALL_HEIGHT_TYPE).Set(roof.Id)
-        w.get_Parameter(DB.BuiltInParameter.WALL_TOP_OFFSET).Set(0.0)
-        walls_up += 1
+    # 3. стены последнего этажа — до низа плиты покрытия
+    walls_up = 0
+    for w in fec(DB.Wall):
+        if w.LevelId == under.Id and is_our_wall(w):
+            w.get_Parameter(DB.BuiltInParameter.WALL_HEIGHT_TYPE).Set(roof.Id)
+            w.get_Parameter(DB.BuiltInParameter.WALL_TOP_OFFSET).Set(-SLAB_T * MM)
+            walls_up += 1
 
-# 4. плита покрытия
-dz = roof.Elevation - under.Elevation
-new_id = DB.ElementTransformUtils.CopyElement(doc, src.Id, DB.XYZ(0, 0, dz))[0]
-slab = doc.GetElement(new_id)
-slab.ChangeTypeId(floor_type(src.FloorType).Id)
-slab.get_Parameter(DB.BuiltInParameter.LEVEL_PARAM).Set(roof.Id)
-slab.get_Parameter(DB.BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM).Set(0.0)
-doc.Regenerate()
+    # 4. плита покрытия
+    dz = roof.Elevation - under.Elevation
+    new_id = DB.ElementTransformUtils.CopyElement(doc, src.Id, DB.XYZ(0, 0, dz))[0]
+    slab = doc.GetElement(new_id)
+    slab.ChangeTypeId(floor_type(src.FloorType).Id)
+    slab.get_Parameter(DB.BuiltInParameter.LEVEL_PARAM).Set(roof.Id)
+    slab.get_Parameter(DB.BuiltInParameter.FLOOR_HEIGHTABOVELEVEL_PARAM).Set(0.0)
+    doc.Regenerate()
 
-# 5. парапет
-h = (top_el - slab_el) * MM
-pt = parapet_type()
-profile = doc.GetElement(slab.SketchId).Profile
-loops = [[c for c in arr] for arr in profile]
-outer = max(loops, key=lambda cs: sum(c.Length for c in cs))
-loop = inner_loop(outer, PARAPET_T * MM / 2)
-n = 0
-if loop is None:
-    print(u"Не смог построить контур парапета — поставь руками")
-else:
-    for c in loop:
-        DB.Wall.Create(doc, c, pt.Id, roof.Id, h, 0.0, False, False)
-        n += 1
+    # 5. парапет
+    h = (top_el - slab_el) * MM
+    pt = parapet_type()
+    profile = doc.GetElement(slab.SketchId).Profile
+    loops = [[c for c in arr] for arr in profile]
+    outer = max(loops, key=lambda cs: sum(c.Length for c in cs))
+    loop = inner_loop(outer, PARAPET_T * MM / 2)
 
-t.Commit()
+    # надстройка (выход на кровлю, машинное отделение): стены на уровне кровли и выше.
+    # Там, где она стоит на краю плиты, парапет не нужен.
+    sup, sup_half = [], 0.0
+    for w in fec(DB.Wall):
+        if tname(w.WallType).startswith(PARAPET_PREFIX) or not isinstance(w.Location, DB.LocationCurve):
+            continue
+        lvl = doc.GetElement(w.LevelId)
+        if lvl is None or lvl.Elevation < roof.Elevation - MM:
+            continue
+        c = w.Location.Curve
+        a_, b_ = c.GetEndPoint(0), c.GetEndPoint(1)
+        sup.append(((a_.X, a_.Y), (b_.X, b_.Y)))
+        sup_half = max(sup_half, w.Width / 2)
+    tol = sup_half + PARAPET_T * MM / 2 + 50 * MM
+
+    n = skipped = 0
+    if loop is None:
+        print(u"Не смог построить контур парапета — поставь руками")
+    else:
+        for c in loop:
+            if not isinstance(c, DB.Line) or not sup:
+                DB.Wall.Create(doc, c, pt.Id, roof.Id, h, 0.0, False, False)
+                n += 1
+                continue
+            p0, p1 = c.GetEndPoint(0), c.GetEndPoint(1)
+            s2, e2 = (p0.X, p0.Y), (p1.X, p1.Y)
+            parts = subtract_intervals(0.0, c.Length, collinear_cuts(s2, e2, sup, tol), MIN_PARAPET)
+            if len(parts) != 1 or parts[0][1] - parts[0][0] < c.Length - MM:
+                skipped += 1
+            d = c.Direction
+            for t0, t1 in parts:
+                DB.Wall.Create(doc, DB.Line.CreateBound(p0 + d * t0, p0 + d * t1), pt.Id, roof.Id, h, 0.0, False, False)
+                n += 1
+
 print(u"Уровень «{}»: +{:.0f}".format(roof.Name, slab_el))
-print(u"Стен {} этажа подтянуто: {}".format(under_no, walls_up))
+print(u"Стен {} этажа подтянуто до низа плиты покрытия: {}".format(under_no, walls_up))
 print(u"Плита покрытия {} мм: готово".format(SLAB_T))
-print(u"Парапет: {} сегментов, высота {:.0f} мм".format(n, top_el - slab_el))
+print(u"Парапет: {} сегментов, высота {:.0f} мм над плитой".format(n, top_el - slab_el))
+if skipped:
+    print(u"Парапет не ставился там, где край занят надстройкой: сторон {}".format(skipped))
