@@ -206,14 +206,20 @@ def extend(cls):
 
 # ---------- типы стен
 wtypes = dict((tname(w), w) for w in DB.FilteredElementCollector(doc).OfClass(DB.WallType))
-base = pick_base_type(doc, "walls_base_type",
-                      [w for w in wtypes.values() if w.Kind == DB.WallKind.Basic],
-                      u"Базовый тип для новых типов стен (лучше простой, без BI_наименования)")
+_base = []
+
+def base_type():
+    """спрашиваем, только когда нужно создать новый тип"""
+    if not _base:
+        _base.append(pick_base_type(doc, "walls_base_type",
+                                    [w for w in wtypes.values() if w.Kind == DB.WallKind.Basic],
+                                    u"Базовый тип для новых типов стен (лучше простой, без BI_наименования)"))
+    return _base[0]
 
 def get_type(prefix, thk):
     name = u"{}_t={}".format(prefix, thk)
     if name not in wtypes:
-        nt = base.Duplicate(name)
+        nt = base_type().Duplicate(name)
         nt.SetCompoundStructure(DB.CompoundStructure.CreateSingleLayerCompoundStructure(
             DB.MaterialFunctionAssignment.Structure, thk * MM, DB.ElementId.InvalidElementId))
         wtypes[name] = nt
