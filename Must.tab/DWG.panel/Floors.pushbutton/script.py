@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 __title__ = "Перекрытие"
-__doc__ = "Плита по наружному контуру стен этажа (с вогнутыми и наклонными участками)"
+__doc__ = ("Плита по наружному контуру стен этажа (с вогнутыми и наклонными участками) "
+           "и отверстиями под лестничные клетки и шахты лифтов")
 import math
 from System.Collections.Generic import List
 from pyrevit import revit, DB, forms
@@ -8,7 +9,9 @@ import mustcfg
 from mustlib import (MM, tname, is_our_wall, is_our_floor, is_tagged, seg_dist,
                      pick_base_type, QuietTransaction)
 
-doc = revit.doc
+doc, uidoc = revit.doc, revit.uidoc
+HOLES_KEY = "floor_holes_pts"     # точки внутри лестниц и шахт (координаты модели, футы)
+MAX_HOLE = 60.0 / (0.3048 ** 2)   # «комната» больше 60 м² — стены не замкнулись, отверстие не режем
 BRIDGE = 4600          # разрывы на одной оси до этой длины (проёмы, витражи) замыкаем, мм
 SAME_LINE = 20 * MM    # стены на одной оси, если оси ближе
 MIN_PART = 1.0 / (0.3048 ** 2)   # куски плиты меньше 1 м² не строим
@@ -22,6 +25,34 @@ walls = [w for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall)
                                        (w.WallType.Kind == DB.WallKind.Curtain and is_tagged(w)))]
 if len([w for w in walls if is_our_wall(w)]) < 2:
     forms.alert(u"На этом этаже нет стен. Сначала запусти «Стены из DWG».", exitscript=True)
+
+# ---------- отверстия: точки внутри лестничных клеток и шахт лифтов
+# В DWG нет отдельных слоёв для лестниц и лифтов, поэтому архитектор один раз кликает
+# внутри каждой. Ядро на всех этажах в одном месте, точки хранятся в модели.
+def pick_points():
+    pts = []
+    while True:
+        try:
+            p = uidoc.Selection.PickPoint(
+                u"Клик внутри лестничной клетки или шахты лифта ({} указано). Esc — готово".format(len(pts)))
+        except Exception:
+            break
+        pts.append([p.X, p.Y])
+    return pts
+
+saved_holes = mustcfg.get(doc, HOLES_KEY) or []
+SAME = u"Отверстия в тех же местах ({} шт.)".format(len(saved_holes))
+NEW = u"Указать лестницы и шахты лифтов (клик внутри каждой)"
+NONE = u"Без отверстий"
+choice = forms.CommandSwitchWindow.show(([SAME] if saved_holes else []) + [NEW, NONE],
+                                        message=u"Отверстия под лестницы и лифты")
+if not choice:
+    forms.alert(u"Отменено", exitscript=True)
+hole_pts = saved_holes if choice == SAME else []
+if choice == NEW:
+    hole_pts = pick_points()
+    if not hole_pts:
+        forms.alert(u"Точки не указаны — плита будет без отверстий", title=u"Перекрытие")
 
 SLAB = int(mustcfg.ask_num(doc, "floor_slab_t", u"Толщина плиты перекрытия, мм (сверь с разрезом):",
                            200, u"Перекрытие"))
@@ -166,10 +197,40 @@ def outlines_by_union():
             continue
         outer = max(loops, key=lambda p: abs(area(p)))   # остальные петли — комнаты
         if abs(area(outer)) >= MIN_PART:
-            out.append(simplify(outer))
+            rooms = [simplify(l) for l in loops if l is not outer]
+            out.append((simplify(outer), rooms))
     if not out:
         raise Exception(u"не нашёл нижнюю грань")
     return out
+
+def inside(pt, poly):
+    """точка внутри многоугольника (луч вправо)"""
+    x, y = pt
+    res = False
+    n = len(poly)
+    for i in range(n):
+        (x1, y1), (x2, y2) = poly[i - 1], poly[i]
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            res = not res
+    return res
+
+def holes_for(outer, rooms, pts, used):
+    """комнаты (петли между стенами), в которых лежат точки"""
+    holes = []
+    for k, pt in enumerate(pts):
+        if not inside(pt, outer):
+            continue
+        room = next((r for r in rooms if inside(pt, r)), None)
+        if room is None:
+            continue
+        used.add(k)
+        if abs(area(room)) > MAX_HOLE:
+            print(u"ВНИМАНИЕ: точка {} попала в помещение {:.0f} м² — похоже, стены вокруг лестницы/шахты "
+                  u"не замкнуты; отверстие не вырезано".format(k + 1, abs(area(room)) * 0.3048 ** 2))
+            continue
+        if not any(r is room for r in holes):
+            holes.append(room)
+    return holes
 
 # ---------- запасной вариант: ступенчатая огибающая углов стен (старый метод)
 def outlines_by_envelope():
@@ -202,10 +263,10 @@ def outlines_by_envelope():
     TR = chain(pts, lambda p: (-p[0], -p[1]), up)
     BR = chain(pts, lambda p: (-p[0], p[1]), down)
     BL = chain(pts, lambda p: (p[0], p[1]), down)
-    return [simplify(stairs(TL) + stairs(TR)[::-1] + stairs(BR) + stairs(BL)[::-1])]
+    return [(simplify(stairs(TL) + stairs(TR)[::-1] + stairs(BR) + stairs(BL)[::-1]), [])]
 
-def to_loop(pts):
-    if area(pts) < 0:
+def to_loop(pts, ccw=True):
+    if (area(pts) < 0) == ccw:      # наружный контур против часовой, отверстия — по часовой
         pts = pts[::-1]
     loop = DB.CurveLoop()
     for i in range(len(pts)):
@@ -246,15 +307,33 @@ with QuietTransaction(doc, u"Перекрытие"):
         outlines = outlines_by_envelope()
         method = u"огибающая (проверь вогнутые участки)"
 
-    made = 0
-    for pts in outlines:
+    if choice == NEW:
+        mustcfg.put(doc, HOLES_KEY, hole_pts)
+
+    made, n_holes, used = 0, 0, set()
+    for outer, rooms in outlines:
+        holes = holes_for(outer, rooms, hole_pts, used)
         loops = List[DB.CurveLoop]()
-        loops.Add(to_loop(pts))
+        loops.Add(to_loop(outer))
+        for h in holes:
+            loops.Add(to_loop(h, ccw=False))
         try:
             DB.Floor.Create(doc, loops, ftype.Id, level.Id)
             made += 1
+            n_holes += len(holes)
         except Exception as ex:
-            print(u"ошибка плиты: {}".format(ex))
+            if not holes:
+                print(u"ошибка плиты: {}".format(ex))
+                continue
+            print(u"ошибка плиты с отверстиями ({}), строю без них".format(ex))
+            loops = List[DB.CurveLoop]()
+            loops.Add(to_loop(outer))
+            DB.Floor.Create(doc, loops, ftype.Id, level.Id)
+            made += 1
+    missed = [k + 1 for k in range(len(hole_pts)) if k not in used]
+    if missed:
+        print(u"ВНИМАНИЕ: точки {} не попали внутрь помещения между стенами — для них отверстий нет"
+              .format(u", ".join(str(k) for k in missed)))
 
     # стены этажа ниже, привязанные к этому уровню, — до низа плиты
     below = 0
@@ -266,7 +345,7 @@ with QuietTransaction(doc, u"Перекрытие"):
             w.get_Parameter(DB.BuiltInParameter.WALL_TOP_OFFSET).Set(-SLAB * MM)
             below += 1
 
-print(u"Плита {}: {} шт., контур {}, углов: {}, перемычек над проёмами: {}".format(
-    name, made, method, u", ".join(str(len(p)) for p in outlines), bridges))
+print(u"Плита {}: {} шт., контур {}, углов: {}, перемычек над проёмами: {}, отверстий: {}".format(
+    name, made, method, u", ".join(str(len(o)) for o, r in outlines), bridges, n_holes))
 if below:
     print(u"Стен этажа ниже опущено до низа плиты: {}".format(below))
