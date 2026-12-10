@@ -9,7 +9,7 @@ from Autodesk.Revit.UI.Selection import ObjectType
 from Autodesk.Revit.DB.Structure import StructuralType
 import mustcfg
 from mustlib import (MM, TAG, TAG_FILLER, norm, tname, layer_of, is_our_wall, is_filler,
-                     is_tagged, hosted, set_comment, pick_base_type, QuietTransaction)
+                     hosted, set_comment, pick_base_type, QuietTransaction)
 
 doc, uidoc = revit.doc, revit.uidoc
 MIN_GAP, MAX_GAP = 500, 3500  # какие разрывы считать проёмами, мм
@@ -72,26 +72,16 @@ def walk(geo):
 
 walk(inst.get_Geometry(DB.Options()))
 
-# ---------- прошлый запуск: вставки и проёмы MustTools на этом этаже
-def our_openings(w):
-    return [i for i in hosted(w) if is_tagged(doc.GetElement(i))]
-
-def is_old_filler(w):
-    """вставка «Проёмов»; старые версии не ставили комментарий — узнаём по проёму MustTools"""
-    if is_filler(w):
-        return True
-    return bool(our_openings(w)) and w.Location.Curve.Length <= (MAX_GAP + 50) * MM
-
+# ---------- прошлый запуск: удаляем только вставки с пометкой MustTools:вставка
+# (вставки старой версии из main пометки не имеют — их не трогаем, как и main:
+#  они просто закрывают свой разрыв, проём в них остаётся)
 level_walls = [w for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall)
                if w.LevelId == level.Id and is_our_wall(w)]
-old_fillers = [w for w in level_walls if is_old_filler(w)]
-old_ops = {}
-for w in level_walls:
-    for i in our_openings(w):
-        old_ops[i.ToString()] = i
+old_fillers = [w for w in level_walls if is_filler(w)]
+old_ops = sum(len(hosted(w)) for w in old_fillers)
 
 # ---------- стены этажа -> группы «одна линия, один тип»
-walls = [w for w in level_walls if not is_old_filler(w)]
+walls = [w for w in level_walls if not is_filler(w)]
 
 groups = []
 for w in walls:
@@ -187,11 +177,10 @@ stat = Counter()
 with QuietTransaction(doc, u"Проёмы"):
 
     # 0) убрать результат прошлого запуска (только наши вставки и проёмы)
-    dels = List[DB.ElementId]([w.Id for w in old_fillers] + list(old_ops.values()))
-    if dels.Count:
-        doc.Delete(dels)
+    if old_fillers:
+        doc.Delete(List[DB.ElementId]([w.Id for w in old_fillers]))   # проёмы удалятся вместе с ними
         doc.Regenerate()
-    print(u"Удалено с прошлого запуска: вставок {}, проёмов {}".format(len(old_fillers), len(old_ops)))
+    print(u"Удалено с прошлого запуска: вставок {}, проёмов в них {}".format(len(old_fillers), old_ops))
 
     # 1) в каждый разрыв — отдельная стена-вставка, существующие стены не трогаем
     openings = []
@@ -213,13 +202,17 @@ with QuietTransaction(doc, u"Проёмы"):
                                     src.WallType.Id, level.Id, 3000 * MM, 0.0, False, False)
             set_comment(filler, TAG_FILLER)
             for bip in (DB.BuiltInParameter.WALL_HEIGHT_TYPE, DB.BuiltInParameter.WALL_TOP_OFFSET,
-                        DB.BuiltInParameter.WALL_USER_HEIGHT_PARAM, DB.BuiltInParameter.WALL_BASE_OFFSET):
+                        DB.BuiltInParameter.WALL_BASE_OFFSET):
                 ps, pf = src.get_Parameter(bip), filler.get_Parameter(bip)
                 if ps and pf and not pf.IsReadOnly:
                     if ps.StorageType == DB.StorageType.ElementId:
                         pf.Set(ps.AsElementId())
                     else:
                         pf.Set(ps.AsDouble())
+            if src.get_Parameter(DB.BuiltInParameter.WALL_HEIGHT_TYPE).AsElementId() == DB.ElementId.InvalidElementId:
+                # верх без привязки к уровню — копируем высоту
+                filler.get_Parameter(DB.BuiltInParameter.WALL_USER_HEIGHT_PARAM).Set(
+                    src.get_Parameter(DB.BuiltInParameter.WALL_USER_HEIGHT_PARAM).AsDouble())
             openings.append((filler, (cur[1] + nxt[0]) / 2, gap, k, g))
     doc.Regenerate()
 
