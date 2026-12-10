@@ -84,8 +84,8 @@ for g in walk(link.get_Geometry(opt)):
 if not pts:
     forms.alert(u"Не нашёл слой с «Витраж» в названии", exitscript=True)
 
-# --- группы стен по линиям ---
-groups = {}
+# --- группы стен по линиям (по допуску, а не корзинами) ---
+groups = []
 for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall):
     if w.LevelId != level.Id or not tname(w.WallType).startswith(PREF_W):
         continue
@@ -98,8 +98,13 @@ for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall):
         d = d.Negate()
     n = DB.XYZ(-d.Y, d.X, 0)
     off = n.DotProduct(p0)
-    key = (int(round(math.degrees(math.atan2(d.Y, d.X)))), int(round(off / (20 * MM))), tname(w.WallType))
-    g = groups.setdefault(key, {"d": d, "n": n, "off": off, "items": []})
+    ang = math.atan2(d.Y, d.X)
+    tn = tname(w.WallType)
+    g = next((g for g in groups if g["tn"] == tn and abs(g["ang"] - ang) < 0.01
+              and abs(g["off"] - off) < 30 * MM), None)
+    if g is None:
+        g = {"d": d, "n": n, "off": off, "ang": ang, "tn": tn, "items": []}
+        groups.append(g)
     t0, t1 = sorted((d.DotProduct(p0), d.DotProduct(p1)))
     g["items"].append((t0, t1, w))
 
@@ -149,7 +154,7 @@ mull_id = ctype.get_Parameter(DB.BuiltInParameter.AUTO_MULLION_INTERIOR_VERT).As
 mull = doc.GetElement(mull_id)
 z0 = level.Elevation
 
-for g in groups.values():
+for g in groups:
     items = sorted(g["items"], key=lambda it: it[0])
     d, n, off = g["d"], g["n"], g["off"]
     for cur, nxt in zip(items, items[1:]):
@@ -160,6 +165,7 @@ for g in groups.values():
         band = cur[2].Width / 2 + 300 * MM
         hits = sum(1 for p in pts if a <= d.DotProduct(p) <= b and abs(n.DotProduct(p) - off) <= band)
         if hits < 2:
+            print(u"  разрыв {:.0f} мм пропущен: линий витража {}".format(gap, hits))
             continue
         s = match(gap)
         mark, h, grids = (s[1], s[3], s[4]) if s else (None, 1750, ())
