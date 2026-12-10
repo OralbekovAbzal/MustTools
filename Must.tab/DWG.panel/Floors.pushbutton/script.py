@@ -39,8 +39,12 @@ segs = []    # [a, b, половина толщины]
 for w in walls:
     c = w.Location.Curve
     a, b = c.GetEndPoint(0), c.GetEndPoint(1)
+    try:
+        half = max(w.Width / 2, 25 * MM)     # у витража толщина может быть ~0
+    except Exception:
+        half = 25 * MM
     if math.hypot(b.X - a.X, b.Y - a.Y) > MM:
-        segs.append(((a.X, a.Y), (b.X, b.Y), w.Width / 2))
+        segs.append(((a.X, a.Y), (b.X, b.Y), half))
 
 # ---------- прямоугольники стен; концы у стыков удлиняем до наружной грани соседа
 rects = []
