@@ -9,7 +9,7 @@ view = revit.active_view
 MM = 1 / 304.8
 BASE_TYPE = u"(витражи)ВН"
 OUR_TYPE = u"(витражи)ВН_MustTools"
-MIN_LEN, MAX_LEN, MAX_THK, TOL, SNAP = 1000, 4500, 500, 150, 30
+MIN_LEN, MAX_LEN, MAX_THK, TOL, SNAP = 1000, 4500, 600, 150, 30
 
 # (этажи, марка, ширина, высота, импосты от начала, мм)
 SPEC = [
@@ -79,6 +79,17 @@ if len(links) > 1:
     link = links[names.index(pick)]
 
 sill = mustcfg.ask_num(doc, "cw_sill", u"Низ витражей 1750 от пола, мм:", 900, u"Витражи")
+
+rng = forms.ask_for_string(default=u"", title=u"Витражи",
+    prompt=u"Скопировать витражи этого этажа на этажи (например 7-12). Пусто — не копировать:")
+targets = []
+for part in (rng or u"").replace(u" ", u"").split(u","):
+    if u"-" in part:
+        a_, b_ = part.split(u"-")
+        targets += range(int(a_), int(b_) + 1)
+    elif part:
+        targets.append(int(part))
+made = []
 
 # --- отрезки слоя «Витражи» ---
 segs = []
@@ -176,9 +187,13 @@ for pts in comps.values():
         xc = (max(xs) + min(xs)) / 2
         p0, p1 = DB.XYZ(xc, min(ys), z0), DB.XYZ(xc, max(ys), z0)
     s = match(length)
-    mark, h, grids = (s[1], s[3], s[4]) if s else (None, 1750, ())
+    if not s:
+        print(u"  {:.0f} мм — нет в спецификации, пропускаю".format(length))
+        continue
+    mark, h, grids = s[1], s[3], s[4]
     base = 0 if h >= 2000 else sill
     w = DB.Wall.Create(doc, DB.Line.CreateBound(p0, p1), ctype.Id, level.Id, h * MM, base * MM, False, False)
+    made.append(w)
     w.get_Parameter(DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS).Set(u"MustTools")
     if mark:
         w.get_Parameter(DB.BuiltInParameter.ALL_MODEL_MARK).Set(mark)
@@ -200,6 +215,38 @@ for pts in comps.values():
                 except Exception:
                     pass
     stat[u"поставлено"] += 1
+
+# --- копирование на другие этажи ---
+from System.Collections.Generic import List
+lv = {}
+for l in DB.FilteredElementCollector(doc).OfClass(DB.Level):
+    mm_ = re.match(r"\s*(\d+)", l.Name)
+    if mm_ and u"Кровля" not in l.Name:
+        lv[int(mm_.group(1))] = l
+copied = 0
+for n_ in targets:
+    tl = lv.get(n_)
+    if tl is None or tl.Id == level.Id or not made:
+        continue
+    olds = [w.Id for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall)
+            if w.LevelId == tl.Id and w.WallType.Kind == DB.WallKind.Curtain
+            and (w.get_Parameter(DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS).AsString() or u"") == u"MustTools"]
+    for i in olds:
+        doc.Delete(i)
+    dz = tl.Elevation - level.Elevation
+    new = DB.ElementTransformUtils.CopyElements(doc, List[DB.ElementId]([w.Id for w in made]), DB.XYZ(0, 0, dz))
+    for nid in new:
+        nw = doc.GetElement(nid)
+        if not isinstance(nw, DB.Wall):
+            continue
+        bc = nw.get_Parameter(DB.BuiltInParameter.WALL_BASE_CONSTRAINT)
+        bo = nw.get_Parameter(DB.BuiltInParameter.WALL_BASE_OFFSET)
+        absz = doc.GetElement(bc.AsElementId()).Elevation + bo.AsDouble()
+        bc.Set(tl.Id)
+        bo.Set(absz - tl.Elevation)
+        copied += 1
+if targets:
+    print(u"Скопировано витражей на этажи {}: {}".format(rng, copied))
 
 t.Commit()
 print(u"Этаж {}: витражей {}, импостов {}, без марки {}".format(
