@@ -142,12 +142,15 @@ t = DB.Transaction(doc, u"MustTools: витражи")
 o = t.GetFailureHandlingOptions(); o.SetFailuresPreprocessor(Quiet()); t.SetFailureHandlingOptions(o)
 t.Start()
 
-# удалить свои витражи на этом уровне
+# удалить свои витражи на этом уровне (сначала собрать, потом удалять)
+old = []
 for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall):
     if w.LevelId == level.Id and w.WallType.Kind == DB.WallKind.Curtain:
         c = w.get_Parameter(DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS)
         if c and c.AsString() == u"MustTools":
-            doc.Delete(w.Id)
+            old.append(w.Id)
+for i in old:
+    doc.Delete(i)
 
 ctype = cw_type()
 mull_id = ctype.get_Parameter(DB.BuiltInParameter.AUTO_MULLION_INTERIOR_VERT).AsElementId()
