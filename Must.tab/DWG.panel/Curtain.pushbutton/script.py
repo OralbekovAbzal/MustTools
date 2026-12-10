@@ -1,16 +1,15 @@
 # -*- coding: utf-8 -*-
 __title__ = u"Витражи"
-import math, re
+import re
 from pyrevit import revit, DB, forms
 import mustcfg
 
 doc = revit.doc
 view = revit.active_view
 MM = 1 / 304.8
-PREF_W = (u"нс_", u"пг_", u"ст_")
 BASE_TYPE = u"(витражи)ВН"
 OUR_TYPE = u"(витражи)ВН_MustTools"
-MIN_GAP, MAX_GAP, TOL = 1200, 4000, 150
+MIN_LEN, MAX_LEN, MAX_THK, TOL, SNAP = 1000, 4500, 500, 150, 30
 
 # (этажи, марка, ширина, высота, импосты от начала, мм)
 SPEC = [
@@ -52,6 +51,16 @@ def walk(geo):
         else:
             yield g
 
+def seg_dist(p, a, b):
+    ax, ay, bx, by = a[0], a[1], b[0], b[1]
+    dx, dy = bx - ax, by - ay
+    L = dx * dx + dy * dy
+    if L < 1e-12:
+        return ((p[0] - ax) ** 2 + (p[1] - ay) ** 2) ** 0.5
+    t = max(0.0, min(1.0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / L))
+    qx, qy = ax + t * dx, ay + t * dy
+    return ((p[0] - qx) ** 2 + (p[1] - qy) ** 2) ** 0.5
+
 # --- уровень и подложка ---
 level = view.GenLevel if isinstance(view, DB.ViewPlan) else None
 if level is None:
@@ -71,42 +80,39 @@ if len(links) > 1:
 
 sill = mustcfg.ask_num(doc, "cw_sill", u"Низ витражей 1750 от пола, мм:", 900, u"Витражи")
 
+# --- отрезки слоя «Витражи» ---
+segs = []
 opt = DB.Options(); opt.View = view
-pts = []
 for g in walk(link.get_Geometry(opt)):
     st = doc.GetElement(g.GraphicsStyleId)
     if not st or u"витраж" not in norm(st.GraphicsStyleCategory.Name):
         continue
     if isinstance(g, DB.PolyLine):
-        pts += list(g.GetCoordinates())
-    elif isinstance(g, DB.Curve) and g.IsBound:
-        pts += [g.GetEndPoint(0), g.GetEndPoint(1)]
-if not pts:
+        c = [(p.X, p.Y) for p in g.GetCoordinates()]
+        segs += zip(c, c[1:])
+    elif isinstance(g, DB.Line):
+        p0, p1 = g.GetEndPoint(0), g.GetEndPoint(1)
+        segs.append(((p0.X, p0.Y), (p1.X, p1.Y)))
+if not segs:
     forms.alert(u"Не нашёл слой с «Витраж» в названии", exitscript=True)
 
-# --- группы стен по линиям (по допуску, а не корзинами) ---
-groups = []
-for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall):
-    if w.LevelId != level.Id or not tname(w.WallType).startswith(PREF_W):
-        continue
-    c = w.Location.Curve
-    if not isinstance(c, DB.Line):
-        continue
-    p0, p1 = c.GetEndPoint(0), c.GetEndPoint(1)
-    d = (p1 - p0).Normalize()
-    if d.X < -1e-6 or (abs(d.X) < 1e-6 and d.Y < 0):
-        d = d.Negate()
-    n = DB.XYZ(-d.Y, d.X, 0)
-    off = n.DotProduct(p0)
-    ang = math.atan2(d.Y, d.X)
-    tn = tname(w.WallType)
-    g = next((g for g in groups if g["tn"] == tn and abs(g["ang"] - ang) < 0.01
-              and abs(g["off"] - off) < 30 * MM), None)
-    if g is None:
-        g = {"d": d, "n": n, "off": off, "ang": ang, "tn": tn, "items": []}
-        groups.append(g)
-    t0, t1 = sorted((d.DotProduct(p0), d.DotProduct(p1)))
-    g["items"].append((t0, t1, w))
+# --- склеить соприкасающиеся отрезки в группы ---
+parent = list(range(len(segs)))
+def find(i):
+    while parent[i] != i:
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    return i
+snap = SNAP * MM
+for i in range(len(segs)):
+    for j in range(i + 1, len(segs)):
+        a, b = segs[i], segs[j]
+        if (seg_dist(a[0], b[0], b[1]) < snap or seg_dist(a[1], b[0], b[1]) < snap or
+                seg_dist(b[0], a[0], a[1]) < snap or seg_dist(b[1], a[0], a[1]) < snap):
+            parent[find(i)] = find(j)
+comps = {}
+for i, s in enumerate(segs):
+    comps.setdefault(find(i), []).extend(s)
 
 def match(width):
     cands = [s for s in SPEC if floor in s[0]]
@@ -121,7 +127,7 @@ def cw_type():
     if base is None:
         forms.alert(u"Нет типа " + BASE_TYPE, exitscript=True)
     t = base.Duplicate(OUR_TYPE)
-    t.get_Parameter(DB.BuiltInParameter.SPACING_LAYOUT_VERT).Set(0)   # None
+    t.get_Parameter(DB.BuiltInParameter.SPACING_LAYOUT_VERT).Set(0)
     return t
 
 def add_vertical(wall, pt):
@@ -142,7 +148,6 @@ t = DB.Transaction(doc, u"MustTools: витражи")
 o = t.GetFailureHandlingOptions(); o.SetFailuresPreprocessor(Quiet()); t.SetFailureHandlingOptions(o)
 t.Start()
 
-# удалить свои витражи на этом уровне (сначала собрать, потом удалять)
 old = []
 for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall):
     if w.LevelId == level.Id and w.WallType.Kind == DB.WallKind.Curtain:
@@ -153,49 +158,48 @@ for i in old:
     doc.Delete(i)
 
 ctype = cw_type()
-mull_id = ctype.get_Parameter(DB.BuiltInParameter.AUTO_MULLION_INTERIOR_VERT).AsElementId()
-mull = doc.GetElement(mull_id)
+mull = doc.GetElement(ctype.get_Parameter(DB.BuiltInParameter.AUTO_MULLION_INTERIOR_VERT).AsElementId())
 z0 = level.Elevation
 
-for g in groups:
-    items = sorted(g["items"], key=lambda it: it[0])
-    d, n, off = g["d"], g["n"], g["off"]
-    for cur, nxt in zip(items, items[1:]):
-        a, b = cur[1], nxt[0]
-        gap = (b - a) / MM
-        if not (MIN_GAP <= gap <= MAX_GAP):
+for pts in comps.values():
+    xs = [p[0] for p in pts]; ys = [p[1] for p in pts]
+    wx, wy = (max(xs) - min(xs)) / MM, (max(ys) - min(ys)) / MM
+    length, thk = max(wx, wy), min(wx, wy)
+    if not (MIN_LEN <= length <= MAX_LEN and thk <= MAX_THK):
+        if length > 500:
+            print(u"  пропущено: {:.0f} x {:.0f} мм (не похоже на прямой витраж)".format(wx, wy))
+        continue
+    if wx >= wy:
+        yc = (max(ys) + min(ys)) / 2
+        p0, p1 = DB.XYZ(min(xs), yc, z0), DB.XYZ(max(xs), yc, z0)
+    else:
+        xc = (max(xs) + min(xs)) / 2
+        p0, p1 = DB.XYZ(xc, min(ys), z0), DB.XYZ(xc, max(ys), z0)
+    s = match(length)
+    mark, h, grids = (s[1], s[3], s[4]) if s else (None, 1750, ())
+    base = 0 if h >= 2000 else sill
+    w = DB.Wall.Create(doc, DB.Line.CreateBound(p0, p1), ctype.Id, level.Id, h * MM, base * MM, False, False)
+    w.get_Parameter(DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS).Set(u"MustTools")
+    if mark:
+        w.get_Parameter(DB.BuiltInParameter.ALL_MODEL_MARK).Set(mark)
+    else:
+        stat[u"без марки"] += 1
+        print(u"  {:.0f} мм — нет в спецификации, без марки".format(length))
+    doc.Regenerate()
+    d = (p1 - p0).Normalize()
+    for x in grids:
+        if x >= length - 100:
             continue
-        band = cur[2].Width / 2 + 300 * MM
-        hits = sum(1 for p in pts if a <= d.DotProduct(p) <= b and abs(n.DotProduct(p) - off) <= band)
-        if hits < 2:
-            print(u"  разрыв {:.0f} мм пропущен: линий витража {}".format(gap, hits))
-            continue
-        s = match(gap)
-        mark, h, grids = (s[1], s[3], s[4]) if s else (None, 1750, ())
-        base = 0 if h >= 2000 else sill
-        p0 = d.Multiply(a) + n.Multiply(off) + DB.XYZ(0, 0, z0)
-        p1 = d.Multiply(b) + n.Multiply(off) + DB.XYZ(0, 0, z0)
-        w = DB.Wall.Create(doc, DB.Line.CreateBound(p0, p1), ctype.Id, level.Id, h * MM, base * MM, False, False)
-        w.get_Parameter(DB.BuiltInParameter.ALL_MODEL_INSTANCE_COMMENTS).Set(u"MustTools")
-        if mark:
-            w.get_Parameter(DB.BuiltInParameter.ALL_MODEL_MARK).Set(mark)
-        else:
-            stat[u"без марки"] += 1
-            print(u"Разрыв {:.0f} мм — нет в спецификации, поставил без марки".format(gap))
-        doc.Regenerate()
-        for x in grids:
-            if x >= gap - 100:
-                continue
-            pt = d.Multiply(a + x * MM) + n.Multiply(off) + DB.XYZ(0, 0, z0 + (base + h / 2.0) * MM)
-            gl = add_vertical(w, pt)
-            if gl and mull:
+        pt = p0 + d.Multiply(x * MM) + DB.XYZ(0, 0, (base + h / 2.0) * MM)
+        gl = add_vertical(w, pt)
+        if gl:
+            stat[u"импостов"] += 1
+            if mull:
                 try:
                     gl.AddMullions(gl.FullCurve, mull, False)
                 except Exception:
                     pass
-            if gl:
-                stat[u"импостов"] += 1
-        stat[u"поставлено"] += 1
+    stat[u"поставлено"] += 1
 
 t.Commit()
 print(u"Этаж {}: витражей {}, импостов {}, без марки {}".format(
