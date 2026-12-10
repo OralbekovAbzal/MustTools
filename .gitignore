@@ -1,0 +1,24 @@
+# macOS / Windows
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Данные проекта клиента: не коммитить
+*.dwg
+*.dxf
+*.rvt
+*.rfa
+*.rte
+*.pdf
+*.bak
+*.0???.rvt
+
+# Python
+*.pyc
+__pycache__/
+
+# Старые настройки слоёв (теперь хранятся в модели)
+Must.tab/DWG.panel/Walls.pushbutton/layers.json
+
+# Claude Code
+.claude/
