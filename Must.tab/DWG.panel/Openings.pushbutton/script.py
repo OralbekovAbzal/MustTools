@@ -154,12 +154,16 @@ def set_param(el, bips, names, value):
             p.Set(value); return True
     return False
 
-base_sym = {
-    WIN_FAMILY: pick_base_type(doc, "openings_base_window", fam_syms[WIN_FAMILY].values(),
-                               u"Базовый тип окна-проёма для копирования"),
-    DOOR_FAMILY: pick_base_type(doc, "openings_base_door", fam_syms[DOOR_FAMILY].values(),
-                                u"Базовый тип двери-проёма для копирования"),
-}
+_BASE = {WIN_FAMILY: ("openings_base_window", u"Базовый тип окна-проёма для копирования"),
+         DOOR_FAMILY: ("openings_base_door", u"Базовый тип двери-проёма для копирования")}
+base_sym = {}
+
+def base_of(family):
+    """спрашиваем, только когда нужно создать новый тип"""
+    if family not in base_sym:
+        key, title = _BASE[family]
+        base_sym[family] = pick_base_type(doc, key, list(fam_syms[family].values()), title)
+    return base_sym[family]
 
 warned = set()
 def get_symbol(family, w, h):
@@ -167,7 +171,7 @@ def get_symbol(family, w, h):
     name = u"(проем){}x{}h".format(w, h)
     if name in syms:
         return syms[name]
-    ns = base_sym[family].Duplicate(name)
+    ns = base_of(family).Duplicate(name)
     okw = set_param(ns, ("FAMILY_WIDTH_PARAM", "WINDOW_WIDTH", "DOOR_WIDTH"),
                     (u"Ширина", u"Width", u"ADSK_Размер_Ширина"), w * MM)
     okh = set_param(ns, ("FAMILY_HEIGHT_PARAM", "WINDOW_HEIGHT", "DOOR_HEIGHT"),
