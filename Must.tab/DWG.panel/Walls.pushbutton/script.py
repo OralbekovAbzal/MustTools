@@ -6,16 +6,17 @@ from collections import defaultdict, Counter
 from System.Collections.Generic import List
 from pyrevit import revit, DB, forms
 from Autodesk.Revit.UI.Selection import ObjectType
+import mustcfg
+from mustlib import (MM, norm, tname, layer_of, is_our_wall, is_filler, hosted, confirm,
+                     pick_base_type, wall_top, set_wall_top, subtract_intervals,
+                     collinear_cuts, WALL_PREFIXES, QuietTransaction)
 
 doc, uidoc = revit.doc, revit.uidoc
-MM = 1 / 304.8
 BRICK = (120, 250, 380, 510, 640)
-CONFIG = os.path.join(os.path.dirname(__file__), "layers.json")
+CFG_KEY = "walls_layers"
+LEGACY_CONFIG = os.path.join(os.path.dirname(__file__), "layers.json")  # старый формат
 MIN_SEG = 80 * MM
 TOL = 20 * MM
-
-def norm(s):  # латинская A -> русская А
-    return s.replace(u"A", u"А").strip().lower()
 
 def guess(name):
     """настройки нового слоя по его названию: [префикс, мин, макс, кирпич?]"""
@@ -30,11 +31,15 @@ def guess(name):
         return [u"пг", 60, 200, False]
     return [u"ст", 60, 650, False]
 
-# ---------- конфиг
-cfg = {"selected": [], "settings": {}}
-if os.path.exists(CONFIG):
-    with io.open(CONFIG, encoding="utf-8") as f:
+# ---------- конфиг слоёв: хранится в модели (раньше — layers.json в папке кнопки)
+cfg = mustcfg.get(doc, CFG_KEY)
+if not cfg and os.path.exists(LEGACY_CONFIG):
+    with io.open(LEGACY_CONFIG, encoding="utf-8") as f:
         cfg = json.load(f)
+    print(u"Настройки слоёв перенесены из layers.json в модель")
+cfg = cfg or {}
+cfg.setdefault("selected", [])
+cfg.setdefault("settings", {})
 
 # ---------- уровень и DWG
 level = doc.ActiveView.GenLevel
@@ -48,12 +53,6 @@ if not isinstance(inst, DB.ImportInstance):
 # ---------- все отрезки DWG по слоям
 raw = defaultdict(list)
 
-def layer_of(obj):
-    gs = doc.GetElement(obj.GraphicsStyleId)
-    if gs and gs.GraphicsStyleCategory:
-        return gs.GraphicsStyleCategory.Name
-    return u""
-
 def add(layer, a, b):
     dx, dy = b.X - a.X, b.Y - a.Y
     L = math.hypot(dx, dy)
@@ -66,11 +65,11 @@ def walk(geo):
             walk(obj.GetInstanceGeometry())
         elif isinstance(obj, DB.PolyLine):
             pts = obj.GetCoordinates()
-            lay = layer_of(obj)
+            lay = layer_of(doc, obj)
             for k in range(pts.Count - 1):
                 add(lay, pts[k], pts[k + 1])
         elif isinstance(obj, DB.Line):
-            add(layer_of(obj), obj.GetEndPoint(0), obj.GetEndPoint(1))
+            add(layer_of(doc, obj), obj.GetEndPoint(0), obj.GetEndPoint(1))
 
 walk(inst.get_Geometry(DB.Options()))
 
@@ -92,12 +91,12 @@ for n in picked:
         cfg["settings"][n] = guess(n)
         settings_n[norm(n)] = cfg["settings"][n]
 cfg["selected"] = picked
-with io.open(CONFIG, "w", encoding="utf-8") as f:
-    f.write(unicode(json.dumps(cfg, ensure_ascii=False, indent=2)))
 
 segs = defaultdict(list)
 for n in picked:
     prefix, tmin, tmax, brick = settings_n[norm(n)]
+    if not prefix.startswith(WALL_PREFIXES) and not (prefix + u"_").startswith(WALL_PREFIXES):
+        prefix = u"ст_" + prefix     # иначе другие кнопки не узнают наши стены
     segs[(prefix, tmin, tmax, BRICK if brick else None)].extend(raw[n])
 
 # ---------- геометрия
@@ -206,12 +205,10 @@ def extend(cls):
     return res
 
 # ---------- типы стен
-def tname(wt):
-    p = wt.get_Parameter(DB.BuiltInParameter.SYMBOL_NAME_PARAM)
-    return p.AsString() if p else u""
-
 wtypes = dict((tname(w), w) for w in DB.FilteredElementCollector(doc).OfClass(DB.WallType))
-base = next(w for w in wtypes.values() if w.Kind == DB.WallKind.Basic)
+base = pick_base_type(doc, "walls_base_type",
+                      [w for w in wtypes.values() if w.Kind == DB.WallKind.Basic],
+                      u"Базовый тип для новых типов стен (лучше простой, без BI_наименования)")
 
 def get_type(prefix, thk):
     name = u"{}_t={}".format(prefix, thk)
@@ -222,50 +219,64 @@ def get_type(prefix, thk):
         wtypes[name] = nt
     return wtypes[name].Id
 
-levels = sorted(DB.FilteredElementCollector(doc).OfClass(DB.Level), key=lambda l: l.Elevation)
-top = next((l for l in levels if l.Elevation > level.Elevation + 0.01), None)
 z = level.Elevation
+slab_t = mustcfg.get(doc, "floor_slab_t", 200)
+top, top_val = wall_top(doc, level, slab_t)
 
-class Quiet(DB.IFailuresPreprocessor):   # предупреждения глушим, ошибки склейки решаем сами
-    def PreprocessFailures(self, fa):
-        result = DB.FailureProcessingResult.Continue
-        for f in fa.GetFailureMessages():
-            if f.GetSeverity() == DB.FailureSeverity.Warning:
-                fa.DeleteWarning(f)
-            elif f.HasResolutions():
-                fa.ResolveFailure(f)
-                result = DB.FailureProcessingResult.ProceedWithCommit
-        return result
-
-tx = DB.Transaction(doc, u"Стены из DWG")
-o = tx.GetFailureHandlingOptions(); o.SetFailuresPreprocessor(Quiet()); tx.SetFailureHandlingOptions(o)
-tx.Start()
-
-old = List[DB.ElementId]()
+# ---------- что удалить: только наши стены прошлого запуска без проёмов
+old, kept = List[DB.ElementId](), []
 for w in DB.FilteredElementCollector(doc).OfClass(DB.Wall):
-    if w.LevelId == level.Id and u"_t=" in tname(w.WallType):
+    if w.LevelId != level.Id or not is_our_wall(w):
+        continue
+    if is_filler(w) or hosted(w):
+        kept.append(w)          # вставки «Проёмов» и стены с окнами/дверями не трогаем
+    else:
         old.Add(w.Id)
-if old.Count:
-    doc.Delete(old)
-print(u"Удалено старых стен: {}".format(old.Count))
 
-errors = 0
-for (prefix, tmin, tmax, std), ss in segs.items():
-    stat = Counter()
-    for s, e, thk in extend(merge(centerlines(ss, tmin, tmax, std))):
-        if math.hypot(e[0] - s[0], e[1] - s[1]) < 50 * MM:
-            continue
-        try:
-            line = DB.Line.CreateBound(DB.XYZ(s[0], s[1], z), DB.XYZ(e[0], e[1], z))
-            w = DB.Wall.Create(doc, line, get_type(prefix, thk), level.Id, 3000 * MM, 0.0, False, False)
-            if top:
-                w.get_Parameter(DB.BuiltInParameter.WALL_HEIGHT_TYPE).Set(top.Id)
-            stat[thk] += 1
-        except Exception as ex:
-            errors += 1
-            print(u"ошибка: {}".format(ex))
-    print(u"{}: {} отрезков -> {}".format(prefix, len(ss),
-          u", ".join(u"t={} x{}".format(k, n) for k, n in sorted(stat.items()))))
-tx.Commit()
+if old.Count and not confirm(
+        u"Этаж «{}»: будет удалено стен прошлого запуска: {}.\n"
+        u"Стены с окнами/дверями и вставки «Проёмов» ({} шт.) останутся.\n\n"
+        u"Продолжить?".format(level.Name, old.Count, len(kept)), title=u"Стены из DWG"):
+    forms.alert(u"Отменено", exitscript=True)
+
+kept_lines = []
+for w in kept:
+    c = w.Location.Curve
+    a, b = c.GetEndPoint(0), c.GetEndPoint(1)
+    kept_lines.append(((a.X, a.Y), (b.X, b.Y)))
+
+def free_parts(s, e):
+    """Куски оси s-e, не занятые оставленными стенами."""
+    if not kept_lines:
+        return [(s, e)]
+    d, L = unit(s, e)
+    cuts = collinear_cuts(s, e, kept_lines, TOL)
+    return [(at(s, d, a), at(s, d, b)) for a, b in subtract_intervals(0.0, L, cuts, 50 * MM)]
+
+with QuietTransaction(doc, u"Стены из DWG"):
+    mustcfg.put(doc, CFG_KEY, cfg)      # в ту же транзакцию: один Ctrl+Z
+    if old.Count:
+        doc.Delete(old)
+    print(u"Удалено старых стен: {}, оставлено с проёмами: {}".format(old.Count, len(kept)))
+
+    errors = 0
+    for (prefix, tmin, tmax, std), ss in segs.items():
+        stat = Counter()
+        for s0, e0, thk in extend(merge(centerlines(ss, tmin, tmax, std))):
+            for s, e in free_parts(s0, e0):
+                if math.hypot(e[0] - s[0], e[1] - s[1]) < 50 * MM:
+                    continue
+                try:
+                    line = DB.Line.CreateBound(DB.XYZ(s[0], s[1], z), DB.XYZ(e[0], e[1], z))
+                    w = DB.Wall.Create(doc, line, get_type(prefix, thk), level.Id, 3000 * MM, 0.0, False, False)
+                    set_wall_top(w, top, top_val)
+                    stat[thk] += 1
+                except Exception as ex:
+                    errors += 1
+                    print(u"ошибка: {}".format(ex))
+        print(u"{}: {} отрезков -> {}".format(prefix, len(ss),
+              u", ".join(u"t={} x{}".format(k, n) for k, n in sorted(stat.items()))))
+    print(u"Верх стен: {}".format(
+        u"уровень «{}» минус плита {} мм".format(top.Name, int(slab_t)) if top
+        else u"высота {} мм".format(int(round(top_val / MM)))))
 print(u"Готово. Ошибок: {}".format(errors))
-print(u"Настройки слоёв: {}".format(CONFIG))
